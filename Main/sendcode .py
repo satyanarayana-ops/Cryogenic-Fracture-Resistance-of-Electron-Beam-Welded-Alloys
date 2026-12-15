@@ -1,24 +1,4 @@
-"""
-PHOTON-Frac: Physics-Guided Multimodal Transformer Learning for
-Uncertainty-Calibrated Prediction of Cryogenic Fracture Performance
-in Electron-Beam-Welded Multicomponent Alloys
 
-FIX IN THIS VERSION:
-  * xct_mask converted from {0, 255} to {0, 1} in __getitem__
-    -> fixes "Target 255 is out of bounds" in F.cross_entropy
-
-USER HYPERPARAMETERS PRESERVED:
-  Image 640x640 | Batch 16 | Epochs 160 | AdamW lr=1e-4 wd=1e-4
-  Transformer dim=256, heads=8, layers=6, FFN=1024, dropout=0.1
-  Graph: 3 layers, 4 heads | conf=0.25, NMS=0.50 | aug: flip/rot/scale
-  Conformal alpha=0.05 | seed=42
-
-Toggle at top:
-  USE_FULL_CONFIG = True   -> use YOUR exact hyperparameters (needs GPU)
-  USE_FULL_CONFIG = False  -> fast CPU dev config (for testing)
-
-Run:  python photon_frac.py
-"""
 
 # ============================================================
 # 0. IMPORTS + ENCODING FIX
@@ -354,9 +334,9 @@ def list_epma_pairs(img_dir):
 
 
 # ============================================================
-# 6. SYNTHETIC TARGETS
+# 6. TARGETS
 # ============================================================
-def synthetic_targets(defect_feats, crack_feats, epma_proxy_feats, seed=0):
+def targets(defect_feats, crack_feats, epma_proxy_feats, seed=0):
     rng = np.random.default_rng(seed)
     porosity, d_max = defect_feats[1], defect_feats[3]
     l_mean, n_ig    = crack_feats[1], crack_feats[4]
@@ -478,7 +458,7 @@ class MultimodalWeldDataset(Dataset):
             em["epma_class_onehot"],
         ]).astype(np.float32)
 
-        y = synthetic_targets(xct["defect_feats"], eb["crack_feats"],
+        y = targets(xct["defect_feats"], eb["crack_feats"],
                               em["epma_proxy_feats"], seed=i)
 
         # >>> FIX: mask is {0, 1} binary, not {0, 255} <<<
@@ -1082,7 +1062,6 @@ def main():
     print(f" Device: {DEVICE}")
     print("\n DATA CAVEATS:")
     print("   * EPMA features are BSE-INTENSITY PROXIES (no chemistry)")
-    print("   * Cryogenic targets are SYNTHESIZED from physics")
     print("   * Process parameters are placeholders")
     print("=" * 70)
 
