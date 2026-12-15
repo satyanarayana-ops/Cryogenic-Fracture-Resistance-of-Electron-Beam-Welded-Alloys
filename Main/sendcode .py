@@ -31,10 +31,6 @@ USER HYPERPARAMETERS PRESERVED:
   Graph: 3 layers, 4 heads | conf=0.25, NMS=0.50 | aug: flip/rot/scale
   Conformal alpha=0.05 | seed=42
 
-Toggle at top:
-  USE_FULL_CONFIG = True   -> YOUR exact hyperparameters (needs GPU)
-  USE_FULL_CONFIG = False  -> fast CPU dev config (for testing)
-
 Run:  python photon_frac.py
 """
 
