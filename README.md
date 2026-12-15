@@ -1,40 +1,20 @@
-# Cryogenic-Fracture-Resistance-of-Electron-Beam-Welded-Alloys
-Uncertainty-Calibrated Assessment of Cryogenic Fracture Resistance in Electron-Beam-Welded Multicomponent Alloys Using Physics-Guided Integration of Heterogeneous Material Characterization Data
-PHOTON-Frac
+PHOTON-Frac: README
 Physics-Guided Multimodal Transformer Learning for Uncertainty-Calibrated Prediction of Cryogenic Fracture Performance in Electron-Beam-Welded Multicomponent Alloys
 1. Overview
-PHOTON-Frac is a physics-guided multimodal deep learning framework designed to investigate fracture-related performance in electron-beam-welded multicomponent alloys.
+PHOTON-Frac is a research-grade deep learning framework for predicting cryogenic fracture performance in electron-beam-welded multicomponent alloys. It fuses three imaging modalities (XCT, EBSD, EPMA) with physics-derived features using a transformer-based multimodal architecture, providing calibrated uncertainty estimates and interpretability.
 
-The framework integrates three complementary characterization modalities:
+The pipeline is organized into 11 outline steps (searchable via [OUTLINE STEP N] in the code).
 
-X-ray Computed Tomography (XCT): Captures internal defects, pores, and crack-related structural information.
-Electron Backscatter Diffraction (EBSD): Provides microstructural crack descriptors, including crack length and initiation characteristics.
-Electron Probe Microanalysis (EPMA): Extracts image-based intensity and microstructural proxy features.
-These modalities are combined using transformer-based visual encoders, a heterogeneous graph attention network, physics-constrained multimodal alignment, and fracture-regime gating.
-
-The framework predicts four fracture-related targets and incorporates split conformal prediction to estimate uncertainty intervals.
-
-Main Features
-Multimodal XCT, EBSD, and EPMA data integration.
-Transformer-based visual feature extraction.
-U-Net-based XCT defect segmentation.
-Heterogeneous Graph Attention Network (HL-HGAT).
-Physics-constrained feature alignment.
-Multimodal transformer fusion.
-Fracture-regime mixture-of-experts gating.
-Multi-target regression.
-Split conformal uncertainty estimation.
-Detection metrics and permutation-based feature importance.
-Stochastic Weight Averaging (SWA).
-CPU development and GPU training configurations.
-2. Framework Architecture
-The PHOTON-Frac architecture consists of the following major modules:
-
-Multimodal Data Acquisition
-Feature Extraction
-Physics-Constrained Alignment
-Multimodal Transformer Fusion
-Fracture-Regime Gating
-Multi-Target Prediction
-Uncertainty Quantification
-
+2. Key Features
+Feature	Description
+SAM 2 Segmentation	Automatic mask generation for welding/microstructural images, with disk cache and graceful fallback to classical CV (Otsu)
+Self-Supervised MAE	Masked-image learning pretraining (75% masking) to extract visual representations
+HL-HGAT	Hodge-Laplacian Heterogeneous Graph Attention Network modelling defect–grain–grain-boundary relationships
+Physics-Constrained Alignment	Cross-modal alignment layer injecting physics priors into every modality
+Multimodal Transformer Fusion	6-layer, 8-head transformer encoder over modality tokens
+Fracture-Regime Gating	Mechanism-sensitive gating layer identifying fracture regimes
+Physics-Consistency Regularization	Penalizes physically implausible predictions (e.g., negative K_IC, porosity mismatch)
+Multi-Target Prediction	K_IC, ductility, P_init, anisotropy
+SWA + Split Conformal Prediction	Stabilized weights + calibrated prediction intervals (α = 0.05)
+SHAP Explainability	Permutation-based feature importance
+Detection Evaluation	Precision, Recall, F1, IoU, mAP@0.5, mAP@0.5:0.95
