@@ -3,7 +3,7 @@ Physics-Guided Multimodal Transformer Learning for Uncertainty-Calibrated Predic
 1. Overview
 PHOTON-Frac is a research-grade deep learning framework for predicting cryogenic fracture performance in electron-beam-welded multicomponent alloys. It fuses three imaging modalities (XCT, EBSD, EPMA) with physics-derived features using a transformer-based multimodal architecture, providing calibrated uncertainty estimates and interpretability.
 
-The pipeline is organized into 11 outline steps (searchable via [OUTLINE STEP N] in the code).
+
 
 2. Key Features
 Feature	Description
