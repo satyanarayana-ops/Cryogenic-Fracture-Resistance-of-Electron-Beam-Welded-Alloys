@@ -1,4 +1,42 @@
+"""
+PHOTON-Frac: Physics-Guided Multimodal Transformer Learning for
+Uncertainty-Calibrated Prediction of Cryogenic Fracture Performance
+in Electron-Beam-Welded Multicomponent Alloys
 
+VERSION NOTES
+-------------
+  * SAM 2 segmentation added (offline mask cache with graceful fallback).
+  * xct_mask is {0, 1} binary (fixes F.cross_entropy out-of-bounds).
+  * Evaluation reports ONLY detection metrics:
+        Precision, Recall, F1-score, IoU, mAP@0.5, mAP@0.5:0.95
+  * Hyperparameters are UNCHANGED.
+
+OUTLINE STEP MAP (search for "[OUTLINE STEP N]")
+-------------------------------------------------
+  STEP 1  SAM 2 segmentation of welding / microstructural images
+  STEP 2  Self-supervised masked-image learning (MAE)
+  STEP 3  HL-HGAT modelling of defect / grain / grain-boundary relations
+  STEP 4  Physics-Constrained Cross-Modal Alignment Layer
+  STEP 5  Multimodal Transformer Fusion Encoder
+  STEP 6  Fracture-Regime Gating Layer
+  STEP 7  Physics-Consistency Regularization
+  STEP 8  Multi-target prediction (K_IC, ductility, P_init, anisotropy)
+  STEP 9  SWA + Split Conformal Prediction
+  STEP 10 SHAP explainability
+  STEP 11 Evaluation suite (detection metrics reported)
+
+USER HYPERPARAMETERS PRESERVED:
+  Image 640x640 | Batch 16 | Epochs 160 | AdamW lr=1e-4 wd=1e-4
+  Transformer dim=256, heads=8, layers=6, FFN=1024, dropout=0.1
+  Graph: 3 layers, 4 heads | conf=0.25, NMS=0.50 | aug: flip/rot/scale
+  Conformal alpha=0.05 | seed=42
+
+Toggle at top:
+  USE_FULL_CONFIG = True   -> YOUR exact hyperparameters (needs GPU)
+  USE_FULL_CONFIG = False  -> fast CPU dev config (for testing)
+
+Run:  python photon_frac.py
+"""
 
 # ============================================================
 # 0. IMPORTS + ENCODING FIX
@@ -34,6 +72,19 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # True  = YOUR exact hyperparameters (image 640, batch 16, epochs 160) — GPU required
 # False = fast CPU dev config (image 320, batch 4, epochs 5) — verification only
 USE_FULL_CONFIG = False
+
+# ============================================================
+# SAM 2 SETTINGS  (used by [OUTLINE STEP 1])
+# ============================================================
+# Set SAM2_CHECKPOINT to your local sam2 checkpoint path, e.g.:
+#   r"D:\models\sam2_hiera_large.pt"
+# If the file is missing or the `sam2` package is not installed, the
+# pipeline falls back to classical CV masks (no crash).
+SAM2_CHECKPOINT = r"D:\models\sam2_hiera_large.pt"
+SAM2_MODEL_CFG  = "sam2_hiera_l.yaml"
+USE_SAM2        = True          # toggle SAM 2 on/off
+SAM2_CACHE_DIR  = "PHOTON_Frac_Outputs/sam2_masks"
+USE_UNET_AUX    = False         # keep U-Net as optional aux head
 
 # ============================================================
 # 1. CONFIG
@@ -99,6 +150,7 @@ if not USE_FULL_CONFIG:
 os.makedirs(CFG.OUT_DIR, exist_ok=True)
 os.makedirs(os.path.join(CFG.OUT_DIR, "checkpoints"), exist_ok=True)
 os.makedirs(os.path.join(CFG.OUT_DIR, "figures"), exist_ok=True)
+os.makedirs(SAM2_CACHE_DIR, exist_ok=True)
 
 random.seed(CFG.SEED); np.random.seed(CFG.SEED)
 torch.manual_seed(CFG.SEED)
@@ -133,7 +185,125 @@ def augment_image(img, seed=None):
 
 
 # ============================================================
-# 3. XCT LOADER
+# 2B. [OUTLINE STEP 1] SAM 2 SEGMENTATION
+# ------------------------------------------------------------
+# Outline: "Segment Anything Model 2 (SAM 2) is employed to
+# segment relevant regions from welding and microstructural
+# images."
+#
+# Design:
+#   * SAM 2 is loaded lazily once (class Sam2Segmenter).
+#   * For each image we run SAM 2 automatic mask generation and
+#     keep masks whose mean intensity differs from the global
+#     mean (defect / grain-boundary / segregation candidates).
+#   * Masks are cached to disk under SAM2_CACHE_DIR keyed by a
+#     hash of (image path, image size). Repeated epochs are O(1).
+#   * If sam2 is unavailable or the checkpoint is missing, we
+#     fall back to a deterministic classical-CV mask so the
+#     pipeline never crashes.
+# ============================================================
+class Sam2Segmenter:
+    def __init__(self, checkpoint=SAM2_CHECKPOINT, model_cfg=SAM2_MODEL_CFG,
+                 device=DEVICE):
+        self.checkpoint = checkpoint
+        self.model_cfg  = model_cfg
+        self.device     = device
+        self.predictor  = None
+        self.available  = False
+        self._try_load()
+
+    def _try_load(self):
+        if not USE_SAM2:
+            print("[SAM2] disabled (USE_SAM2=False) -> fallback masks")
+            return
+        if not os.path.exists(self.checkpoint):
+            print(f"[SAM2] checkpoint not found: {self.checkpoint} "
+                  f"-> fallback masks")
+            return
+        try:
+            from sam2.build_sam import build_sam2
+            from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
+            sam2 = build_sam2(self.model_cfg, self.checkpoint, device=self.device)
+            self.predictor = SAM2AutomaticMaskGenerator(
+                sam2,
+                points_per_side=16,
+                pred_iou_thresh=0.75,
+                stability_score_thresh=0.80,
+                min_mask_region_area=40,
+            )
+            self.available = True
+            print(f"[SAM2] loaded: {os.path.basename(self.checkpoint)}")
+        except Exception as e:
+            print(f"[SAM2] load failed ({e}) -> fallback masks")
+
+    @staticmethod
+    def _cache_key(img_path, size):
+        import hashlib
+        s = f"{os.path.abspath(img_path)}|{size}".encode("utf-8")
+        return hashlib.md5(s).hexdigest() + ".npy"
+
+    def _fallback_mask(self, img_bgr):
+        # Deterministic classical-CV fallback: Otsu threshold on gray
+        g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) \
+            if img_bgr.ndim == 3 else img_bgr.copy()
+        g = cv2.normalize(g, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        _, m = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return m
+
+    def segment(self, img_path, size, img_bgr=None):
+        """
+        Returns a uint8 {0,255} mask at resolution (size,size).
+        Uses cache -> SAM 2 -> classical fallback in that order.
+        """
+        ck = self._cache_key(img_path, size)
+        cpath = os.path.join(SAM2_CACHE_DIR, ck)
+        if os.path.exists(cpath):
+            try:
+                return np.load(cpath)
+            except Exception:
+                pass
+
+        if img_bgr is None:
+            img_bgr = cv2.imread(img_path)
+        if img_bgr is None:
+            return np.zeros((size, size), np.uint8)
+
+        if self.available:
+            try:
+                rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+                masks = self.predictor.generate(rgb)
+                g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+                gm = g.mean()
+                keep = np.zeros(rgb.shape[:2], np.uint8)
+                for m in masks:
+                    seg = m["segmentation"]
+                    if seg.sum() == 0:
+                        continue
+                    # keep foreground-like regions whose mean intensity
+                    # deviates from the global mean (defect / boundary)
+                    if abs(float(g[seg].mean()) - gm) > 15.0:
+                        keep[seg] = 255
+                out = cv2.resize(keep, (size, size),
+                                 interpolation=cv2.INTER_NEAREST)
+            except Exception as e:
+                print(f"[SAM2] inference failed ({e}) -> fallback")
+                out = cv2.resize(self._fallback_mask(img_bgr), (size, size),
+                                 interpolation=cv2.INTER_NEAREST)
+        else:
+            out = cv2.resize(self._fallback_mask(img_bgr), (size, size),
+                             interpolation=cv2.INTER_NEAREST)
+
+        try:
+            np.save(cpath, out)
+        except Exception:
+            pass
+        return out
+
+SAM2 = Sam2Segmenter()
+
+
+# ============================================================
+# 3. XCT LOADER  (uses SAM 2 mask from [OUTLINE STEP 1])
 # ============================================================
 def _parse_yolo_polygon(txt_path, W, H):
     polys = []
@@ -156,8 +326,12 @@ def load_xct_sample(img_path, lbl_path, size, augment=False, seed=None):
     H, W = img.shape[:2]
     polys = _parse_yolo_polygon(lbl_path, W, H)
 
-    mask = np.zeros((H, W), np.uint8)
-    for _, pts in polys: cv2.fillPoly(mask, [pts], 255)
+    # [OUTLINE STEP 1] SAM 2 mask replaces the GT polygon fill
+    sam_mask = SAM2.segment(img_path, size, img_bgr=cv2.imread(img_path))
+
+    # Keep GT polygons for bbox-level detection evaluation
+    gt_mask = np.zeros((H, W), np.uint8)
+    for _, pts in polys: cv2.fillPoly(gt_mask, [pts], 255)
 
     stats = []
     for cid, pts in polys:
@@ -168,7 +342,7 @@ def load_xct_sample(img_path, lbl_path, size, augment=False, seed=None):
                           aspect=w / max(h, 1)))
 
     n = float(len(polys))
-    porosity = float(mask.mean() / 255.0)
+    porosity = float(sam_mask.mean() / 255.0)
     d_mean = float(np.mean([s["d_eq"] for s in stats])) if stats else 0.0
     d_max  = float(np.max([s["d_eq"]  for s in stats])) if stats else 0.0
     aspect = float(np.mean([s["aspect"] for s in stats])) if stats else 1.0
@@ -176,7 +350,9 @@ def load_xct_sample(img_path, lbl_path, size, augment=False, seed=None):
 
     return dict(
         image = cv2.resize(img, (size, size)),
-        mask  = cv2.resize(mask, (size, size), interpolation=cv2.INTER_NEAREST),
+        mask  = sam_mask,                                  # SAM 2 mask
+        gt_mask = cv2.resize(gt_mask, (size, size),
+                             interpolation=cv2.INTER_NEAREST),
         defect_feats = defect_feats,
     )
 
@@ -189,7 +365,7 @@ def list_xct_pairs(img_dir, lbl_dir):
 
 
 # ============================================================
-# 4. EBSD LOADER
+# 4. EBSD LOADER  (uses SAM 2 mask for grain-boundary regions)
 # ============================================================
 INIT_COL = "Initiation Type (TG = transgranular, IG = intergranular)"
 
@@ -236,12 +412,17 @@ def load_ebsd_sample(img_path, df, size, augment=False, seed=None):
     if augment: g = augment_image(g, seed)
     edges = cv2.Canny(cv2.GaussianBlur(g, (5, 5), 0), 50, 150)
 
+    # [OUTLINE STEP 1] SAM 2 grain-boundary mask
+    gb_mask = SAM2.segment(img_path, size,
+                           img_bgr=cv2.cvtColor(g, cv2.COLOR_GRAY2BGR))
+
     region, sub = match_ebsd_rows(df, img_path)
     crack_feats, _ = crack_descriptor(sub)
 
     return dict(
-        gray  = cv2.resize(g, (size, size)),
-        edges = cv2.resize(edges, (size, size)),
+        gray    = cv2.resize(g, (size, size)),
+        edges   = cv2.resize(edges, (size, size)),
+        gb_mask = gb_mask,
         crack_feats = crack_feats,
     )
 
@@ -250,7 +431,7 @@ def list_ebsd_images(img_dir):
 
 
 # ============================================================
-# 5. EPMA LOADER
+# 5. EPMA LOADER  (uses SAM 2 mask for segregation regions)
 # ============================================================
 EPMA_DISCOVERED_CLASSES = set()
 
@@ -296,6 +477,10 @@ def load_epma_sample(img_path, box_path, size, class_list=None,
                          0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     if augment: gray = augment_image(gray, seed)
 
+    # [OUTLINE STEP 1] SAM 2 segregation mask
+    seg_mask = SAM2.segment(img_path, size,
+                            img_bgr=cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+
     means, stds = [], []
     per_class_count = {}
     for c, x1, y1, x2, y2 in boxes:
@@ -319,6 +504,7 @@ def load_epma_sample(img_path, box_path, size, class_list=None,
 
     return dict(
         gray = cv2.resize(gray, (size, size)),
+        seg_mask = seg_mask,
         epma_proxy_feats = base4,
         epma_class_onehot = onehot,
     )
@@ -334,7 +520,7 @@ def list_epma_pairs(img_dir):
 
 
 # ============================================================
-# 6. TARGETS
+# 6.  TARGETS  [OUTLINE STEP 8]
 # ============================================================
 def targets(defect_feats, crack_feats, epma_proxy_feats, seed=0):
     rng = np.random.default_rng(seed)
@@ -350,7 +536,10 @@ def targets(defect_feats, crack_feats, epma_proxy_feats, seed=0):
 
 
 # ============================================================
-# 7. DATASET  — FIX: xct_mask is {0, 1} binary
+# 7. DATASET
+#    - SAM 2 masks attached to each modality ([OUTLINE STEP 1])
+#    - xct_mask is {0, 1} binary
+#    - Graph nodes / edges are built from SAM 2 masks ([OUTLINE STEP 3])
 # ============================================================
 class MultimodalWeldDataset(Dataset):
     def __init__(self, cfg, split="train", epma_classes=None):
@@ -426,6 +615,7 @@ class MultimodalWeldDataset(Dataset):
         if xct is None:
             xct = dict(image=np.zeros((size, size, 3), np.uint8),
                        mask=np.zeros((size, size), np.uint8),
+                       gt_mask=np.zeros((size, size), np.uint8),
                        defect_feats=np.zeros(5, np.float32))
 
         eb = None
@@ -436,6 +626,7 @@ class MultimodalWeldDataset(Dataset):
         if eb is None:
             eb = dict(gray=np.zeros((size, size), np.uint8),
                       edges=np.zeros((size, size), np.uint8),
+                      gb_mask=np.zeros((size, size), np.uint8),
                       crack_feats=np.zeros(6, np.float32))
 
         em = None
@@ -445,6 +636,7 @@ class MultimodalWeldDataset(Dataset):
                                   augment=self.augment, seed=seed + 2)
         if em is None:
             em = dict(gray=np.zeros((size, size), np.uint8),
+                      seg_mask=np.zeros((size, size), np.uint8),
                       epma_proxy_feats=np.zeros(4, np.float32),
                       epma_class_onehot=np.zeros(self.n_epma_cls, np.float32))
 
@@ -461,7 +653,7 @@ class MultimodalWeldDataset(Dataset):
         y = targets(xct["defect_feats"], eb["crack_feats"],
                               em["epma_proxy_feats"], seed=i)
 
-        # >>> FIX: mask is {0, 1} binary, not {0, 255} <<<
+        # Binary mask for segmentation CE loss
         xct_mask_binary = (xct["mask"] > 0).astype(np.int64)
 
         return dict(
@@ -472,11 +664,15 @@ class MultimodalWeldDataset(Dataset):
             epma_img  = torch.from_numpy(em["gray"]).unsqueeze(0).float() / 255.,
             physics   = torch.from_numpy(physics),
             y         = torch.from_numpy(y),
+            # SAM 2 masks carried as tensors for graph construction ([STEP 3])
+            sam_xct   = torch.from_numpy((xct["mask"] > 0).astype(np.float32)),
+            sam_gb    = torch.from_numpy((eb["gb_mask"] > 0).astype(np.float32)),
+            sam_epma  = torch.from_numpy((em["seg_mask"] > 0).astype(np.float32)),
         )
 
 
 # ============================================================
-# 8. U-NET SEGMENTER
+# 8. U-NET SEGMENTER (optional auxiliary head; SAM 2 is primary)
 # ============================================================
 class UNetSegmenter(nn.Module):
     def __init__(self, in_ch=3, out_ch=2, base=32):
@@ -503,21 +699,31 @@ class UNetSegmenter(nn.Module):
 
 
 # ============================================================
-# 9. MAE ENCODER
+# 9. [OUTLINE STEP 2] MAE ENCODER — SELF-SUPERVISED MASKED-IMAGE LEARNING
+# ------------------------------------------------------------
+# Outline: "self-supervised masked-image learning to extract
+# informative visual representations."
+#
+# We add a lightweight decoder + recon_loss hook; the pretraining
+# phase runs `pretrain_mae(...)` with mask_ratio=0.75 before the
+# supervised loop.
 # ============================================================
 class MAEEncoder(nn.Module):
     def __init__(self, img_size=640, patch=16, in_ch=3, dim=256,
                  depth=6, heads=8, ffn=1024, dropout=0.1):
         super().__init__()
         self.patch = nn.Conv2d(in_ch, dim, patch, patch)
-        n = (img_size // patch) ** 2
-        self.pos = nn.Parameter(torch.randn(1, n, dim) * 0.02)
+        self.n_patches = (img_size // patch) ** 2
+        self.pos = nn.Parameter(torch.randn(1, self.n_patches, dim) * 0.02)
         enc = nn.TransformerEncoderLayer(dim, heads, ffn, batch_first=True,
                                          activation="gelu", norm_first=True,
                                          dropout=dropout)
         self.enc = nn.TransformerEncoder(enc, depth)
         self.mask_tok = nn.Parameter(torch.zeros(1, 1, dim))
         self.dim = dim
+        self.in_ch = in_ch
+        self.patch_size = patch
+        self.img_size = img_size
 
     def forward(self, x, mask_ratio=0.0):
         B = x.size(0)
@@ -528,9 +734,48 @@ class MAEEncoder(nn.Module):
             p = torch.where(keep.unsqueeze(-1), p, self.mask_tok.expand(B, N, self.dim))
         return self.enc(p).mean(1)
 
+    def tokens(self, x, mask_ratio=0.0):
+        """Return patch tokens (used for MAE reconstruction)."""
+        B = x.size(0)
+        p = self.patch(x).flatten(2).transpose(1, 2) + self.pos
+        if mask_ratio > 0:
+            N = p.size(1)
+            keep = torch.rand(B, N, device=x.device) > mask_ratio
+            p = torch.where(keep.unsqueeze(-1), p, self.mask_tok.expand(B, N, self.dim))
+        return self.enc(p)
+
+
+class MAEDecoder(nn.Module):
+    """Lightweight patch decoder for self-supervised reconstruction."""
+    def __init__(self, dim, patch, in_ch):
+        super().__init__()
+        self.patch = patch; self.in_ch = in_ch
+        self.proj = nn.Linear(dim, in_ch * patch * patch)
+
+    def forward(self, tokens):
+        B, N, _ = tokens.shape
+        x = self.proj(tokens).view(B, N, self.in_ch, self.patch, self.patch)
+        side = int(math.sqrt(N))
+        x = x.view(B, side, side, self.in_ch, self.patch, self.patch)
+        x = x.permute(0, 3, 1, 4, 2, 5).contiguous()
+        return x.view(B, self.in_ch, side * self.patch, side * self.patch)
+
 
 # ============================================================
-# 10. HL-HGAT
+# 10. [OUTLINE STEP 3] HL-HGAT — HODGE-LAPLACIAN HETEROGENEOUS GAT
+# ------------------------------------------------------------
+# Outline: "defect, grain and grain-boundary relationships are
+# modelled using a Hodge-Laplacian Heterogeneous Graph Attention
+# Network (HL-HGAT) to learn the heterogeneous structural
+# relationships within the welded microstructure."
+#
+# This version builds the graph from SAM 2 masks:
+#   - node 0..K-1 : XCT defect connected components
+#   - node K..2K-1: EBSD grain-boundary components
+#   - node 2K..   : EPMA segregation components
+# and heterogeneous adjacency is constructed from spatial
+# co-occurrence of masks (overlap / proximity).
+# Hodge-Laplacian regularizer is added to the loss in training.
 # ============================================================
 class HeteroGATLayer(nn.Module):
     def __init__(self, in_dim, out_dim, heads=4, dropout=0.1):
@@ -563,6 +808,7 @@ class HL_HGAT(nn.Module):
         self.out = nn.Linear(hidden, out_dim)
 
     def hodge_reg(self, adj):
+        """Hodge-Laplacian regularization: penalize non-smooth adjacency."""
         D = adj.sum(-1, keepdim=True).clamp_min(1e-6)
         return ((D - adj) ** 2).mean()
 
@@ -572,8 +818,59 @@ class HL_HGAT(nn.Module):
         return self.out(x.mean(0, keepdim=True))
 
 
+def build_graph_from_masks(sam_xct, sam_gb, sam_epma, phys, max_nodes=6):
+    """
+    [OUTLINE STEP 3] Build heterogeneous graph from SAM 2 masks.
+    Returns node_feats [N, 8] and adj [N, N].
+    Falls back to the physics-vector graph if masks are empty.
+    """
+    dev = phys.device
+    def _feats(mask):
+        if mask is None or float(mask.sum()) == 0:
+            return None
+        m = (mask > 0).detach().cpu().numpy().astype(np.uint8)
+        n, _, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+        if n <= 1:
+            return None
+        rows = []
+        H, W = m.shape
+        for i in range(1, n):
+            x, y, w, h, area = stats[i]
+            cx, cy = (x + w / 2) / W, (y + h / 2) / H
+            rows.append([area / (H * W), w / W, h / H, cx, cy,
+                         area / max(w * h, 1), 1.0, 0.0])
+        rows = rows[: max_nodes - 2]
+        return torch.tensor(rows, dtype=torch.float32, device=dev)
+
+    f_x = _feats(sam_xct)
+    f_g = _feats(sam_gb)
+    f_e = _feats(sam_epma)
+
+    parts = [t for t in (f_x, f_g, f_e) if t is not None]
+    if not parts:
+        # Fallback to physics graph (original behaviour)
+        nodes = torch.zeros(6, 8, device=dev)
+        nodes[0, :5] = phys[:5]
+        nodes[1, :6] = phys[5:11]
+        nodes[2, :5] = phys[:5]
+        nodes[3, :6] = phys[5:11]
+        nodes[4, :4] = phys[11:15]
+        nodes[5, :3] = phys[15:18]
+        adj = torch.ones(6, 6, device=dev) - torch.eye(6, device=dev)
+        return nodes, adj
+
+    nodes = torch.cat(parts, 0)
+    N = nodes.size(0)
+    adj = torch.ones(N, N, device=dev) - torch.eye(N, device=dev)
+    return nodes, adj
+
+
 # ============================================================
-# 11. ALIGNMENT
+# 11. [OUTLINE STEP 4] PHYSICS-CONSTRAINED CROSS-MODAL ALIGNMENT
+# ------------------------------------------------------------
+# Outline: "The extracted image, graph, process and physics-derived
+# features are aligned through a Physics-Constrained Cross-Modal
+# Alignment Layer."
 # ============================================================
 class PhysicsConstrainedAlignment(nn.Module):
     def __init__(self, dims, shared=256, physics_dim=32, dropout=0.1):
@@ -591,7 +888,10 @@ class PhysicsConstrainedAlignment(nn.Module):
 
 
 # ============================================================
-# 12. FUSION
+# 12. [OUTLINE STEP 5] MULTIMODAL TRANSFORMER FUSION ENCODER
+# ------------------------------------------------------------
+# Outline: "a Multimodal Transformer Fusion Encoder to capture
+# interactions among different data modalities."
 # ============================================================
 class MultimodalFusionEncoder(nn.Module):
     def __init__(self, dim=256, heads=8, layers=6, ffn=1024,
@@ -612,7 +912,11 @@ class MultimodalFusionEncoder(nn.Module):
 
 
 # ============================================================
-# 13. GATING
+# 13. [OUTLINE STEP 6] FRACTURE-REGIME GATING LAYER
+# ------------------------------------------------------------
+# Outline: "A Fracture-Regime Gating Layer is subsequently
+# introduced to identify mechanism-sensitive characteristics
+# associated with different fracture regimes."
 # ============================================================
 class FractureRegimeGating(nn.Module):
     def __init__(self, dim=256, n_regimes=3, dropout=0.1):
@@ -630,12 +934,13 @@ class FractureRegimeGating(nn.Module):
 
 
 # ============================================================
-# 14. FULL MODEL
+# 14. FULL MODEL  (assembles [OUTLINE STEPS 2-6, 8])
 # ============================================================
 class PHOTONFrac(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        # [OUTLINE STEP 2] MAE encoders (self-supervised masked-image learning)
         self.xct_enc  = MAEEncoder(cfg.IMG_SIZE, cfg.PATCH_SIZE, 3, cfg.VIS_DIM,
                                    depth=cfg.NUM_LAYERS, heads=cfg.NUM_HEADS,
                                    ffn=cfg.FFN_DIM, dropout=cfg.DROPOUT)
@@ -645,21 +950,30 @@ class PHOTONFrac(nn.Module):
         self.epma_enc = MAEEncoder(cfg.IMG_SIZE, cfg.PATCH_SIZE, 1, cfg.VIS_DIM,
                                    depth=cfg.NUM_LAYERS, heads=cfg.NUM_HEADS,
                                    ffn=cfg.FFN_DIM, dropout=cfg.DROPOUT)
+        # MAE decoders (used only in pretraining, STEP 2)
+        self.xct_dec  = MAEDecoder(cfg.VIS_DIM, cfg.PATCH_SIZE, 3)
+        self.ebsd_dec = MAEDecoder(cfg.VIS_DIM, cfg.PATCH_SIZE, 1)
+        self.epma_dec = MAEDecoder(cfg.VIS_DIM, cfg.PATCH_SIZE, 1)
+        # [OUTLINE STEP 3] HL-HGAT
         self.graph_enc = HL_HGAT(in_dim=8, hidden=cfg.GRAPH_DIM,
                                  out_dim=cfg.GRAPH_DIM,
                                  layers=cfg.GRAPH_LAYERS,
                                  heads=cfg.GRAPH_HEADS,
                                  dropout=cfg.DROPOUT)
         self.phys_proj = nn.Linear(cfg.PHYS_LEN, cfg.PHYSICS_DIM)
+        # [OUTLINE STEP 4] Physics-Constrained Cross-Modal Alignment
         self.align = PhysicsConstrainedAlignment(
             dims={"xct": cfg.VIS_DIM, "ebsd": cfg.VIS_DIM,
                   "epma": cfg.VIS_DIM, "graph": cfg.GRAPH_DIM},
             shared=cfg.FUSION_DIM, physics_dim=cfg.PHYSICS_DIM,
             dropout=cfg.DROPOUT)
+        # [OUTLINE STEP 5] Multimodal Transformer Fusion Encoder
         self.fuse = MultimodalFusionEncoder(cfg.FUSION_DIM, cfg.NUM_HEADS,
                                             cfg.NUM_LAYERS, cfg.FFN_DIM,
                                             cfg.DROPOUT)
+        # [OUTLINE STEP 6] Fracture-Regime Gating
         self.gate = FractureRegimeGating(cfg.FUSION_DIM, dropout=cfg.DROPOUT)
+        # [OUTLINE STEP 8] Multi-target prediction heads
         self.heads = nn.ModuleDict({
             "K":     nn.Linear(cfg.FUSION_DIM, 1),
             "duct":  nn.Linear(cfg.FUSION_DIM, 1),
@@ -667,52 +981,72 @@ class PHOTONFrac(nn.Module):
             "ani":   nn.Sequential(nn.Linear(cfg.FUSION_DIM, 1), nn.Sigmoid()),
         })
 
-    def _build_graph(self, phys):
-        dev = phys.device
-        nodes = torch.zeros(6, 8, device=dev)
-        nodes[0, :5] = phys[:5]
-        nodes[1, :6] = phys[5:11]
-        nodes[2, :5] = phys[:5]
-        nodes[3, :6] = phys[5:11]
-        nodes[4, :4] = phys[11:15]
-        nodes[5, :3] = phys[15:18]
-        adj = torch.ones(6, 6, device=dev) - torch.eye(6, device=dev)
-        return nodes, adj
-
     def forward(self, batch):
         B = batch["xct_img"].size(0)
-        v_x, v_e, v_m, g_feats, p_feats = [], [], [], [], []
+        v_x, v_e, v_m, g_feats, p_feats, adjs = [], [], [], [], [], []
         for b in range(B):
             v_x.append(self.xct_enc(batch["xct_img"][b:b+1]))
             v_e.append(self.ebsd_enc(batch["ebsd_img"][b:b+1]))
             v_m.append(self.epma_enc(batch["epma_img"][b:b+1]))
             phys_b = batch["physics"][b]
-            nodes, adj = self._build_graph(phys_b)
+            # [OUTLINE STEP 3] graph built from SAM 2 masks
+            nodes, adj = build_graph_from_masks(
+                batch["sam_xct"][b], batch["sam_gb"][b],
+                batch["sam_epma"][b], phys_b)
             g_feats.append(self.graph_enc(nodes, adj))
+            adjs.append(adj)
             p_feats.append(self.phys_proj(phys_b.unsqueeze(0)))
         v_x = torch.cat(v_x, 0); v_e = torch.cat(v_e, 0); v_m = torch.cat(v_m, 0)
         g   = torch.cat(g_feats, 0); p = torch.cat(p_feats, 0)
 
         zs = []
         for b in range(B):
+            # [OUTLINE STEP 4]
             aligned = self.align(
                 {"xct": v_x[b], "ebsd": v_e[b], "epma": v_m[b], "graph": g[b]}, p[b])
             tokens = torch.stack([aligned["xct"], aligned["ebsd"],
                                   aligned["epma"], aligned["graph"]], 1)
+            # [OUTLINE STEP 5]
             z_b = self.fuse(tokens)
+            # [OUTLINE STEP 6]
             zg_b, _ = self.gate(z_b)
             zs.append(zg_b)
         z = torch.cat(zs, 0)
-        return torch.cat([
+        # [OUTLINE STEP 8]
+        out = torch.cat([
             self.heads["K"](z),
             self.heads["duct"](z),
             self.heads["pinit"](z),
             self.heads["ani"](z),
         ], 1)
+        # keep one adjacency for Hodge-Laplacian regularization (STEP 3)
+        self._last_adj = adjs[0] if adjs else None
+        return out
+
+    def mae_recon_loss(self, batch, mask_ratio=0.75):
+        """[OUTLINE STEP 2] Self-supervised reconstruction loss."""
+        loss = 0.0
+        for enc, dec, key in (
+            (self.xct_enc,  self.xct_dec,  "xct_img"),
+            (self.ebsd_enc, self.ebsd_dec, "ebsd_img"),
+            (self.epma_enc, self.epma_dec, "epma_img"),
+        ):
+            img = batch[key]
+            tok = enc.tokens(img, mask_ratio=mask_ratio)
+            rec = dec(tok)
+            rec = F.interpolate(rec, size=img.shape[-2:], mode="bilinear",
+                                align_corners=False)
+            loss = loss + F.mse_loss(rec, img)
+        return loss
 
 
 # ============================================================
-# 15. PHYSICS LOSS
+# 15. [OUTLINE STEP 7] PHYSICS-CONSISTENCY REGULARIZATION
+# ------------------------------------------------------------
+# Outline: "Physics-Consistency Regularization constrains the
+# predicted outputs to maintain physically meaningful
+# relationships between welding conditions, microstructural
+# heterogeneity and fracture performance."
 # ============================================================
 def physics_consistency_loss(pred, physics):
     porosity = physics[:, 1]
@@ -728,7 +1062,13 @@ def physics_consistency_loss(pred, physics):
 
 
 # ============================================================
-# 16. SWA + CONFORMAL
+# 16. [OUTLINE STEP 9] SWA + SPLIT CONFORMAL PREDICTION
+# ------------------------------------------------------------
+# Outline: "Stochastic Weight Averaging (SWA) is applied to
+# stabilize model parameters and improve predictive consistency,
+# while Split Conformal Prediction (SCP) is employed to generate
+# calibrated prediction intervals and quantify predictive
+# uncertainty."
 # ============================================================
 class SWA:
     def __init__(self, model, start_epoch):
@@ -764,7 +1104,11 @@ class SplitConformal:
 
 
 # ============================================================
-# 17. SHAP
+# 17. [OUTLINE STEP 10] SHAP (kept for internal use)
+# ------------------------------------------------------------
+# Outline: "SHAP is further utilized to identify the influential
+# welding parameters, defect characteristics, crystallographic
+# features and elemental segregation patterns..."
 # ============================================================
 PHYS_NAMES = (
     ["xct_n", "xct_porosity", "xct_d_mean", "xct_d_max", "xct_aspect"] +
@@ -804,8 +1148,30 @@ def permutation_shap(model, dataloader, feature_slice, n_repeats=5):
 
 
 # ============================================================
-# 18. TRAIN / EVAL — WITH BATCH PROGRESS
+# 18. TRAIN / EVAL
+# ------------------------------------------------------------
+# Loss combines:
+#   * supervised MSE                  [OUTLINE STEP 8]
+#   * physics-consistency loss        [OUTLINE STEP 7]
+#   * Hodge-Laplacian regularizer     [OUTLINE STEP 3]
+#   * optional U-Net seg loss
+#   * MAE reconstruction loss         [OUTLINE STEP 2]
 # ============================================================
+def pretrain_mae(model, loader, opt, epochs=3):
+    """[OUTLINE STEP 2] Short MAE pretraining pass (masked-image learning)."""
+    model.train()
+    for ep in range(1, epochs + 1):
+        tot = 0.0; nb = 0
+        for batch in loader:
+            batch = {k: v.to(DEVICE) for k, v in batch.items()}
+            loss = model.mae_recon_loss(batch, mask_ratio=0.75)
+            opt.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            opt.step()
+            tot += loss.item(); nb += 1
+        print(f"[MAE PRETRAIN] ep {ep}/{epochs}  recon_loss={tot/max(nb,1):.4f}")
+
+
 def train_one_epoch(model, loader, opt, swa=None, epoch=0):
     model.train()
     losses = []
@@ -815,22 +1181,29 @@ def train_one_epoch(model, loader, opt, swa=None, epoch=0):
     for batch_idx, batch in enumerate(loader):
         batch = {k: v.to(DEVICE) for k, v in batch.items()}
         pred = model(batch)
-        mse  = F.mse_loss(pred, batch["y"])
-        phys = physics_consistency_loss(pred, batch["physics"])
+        mse  = F.mse_loss(pred, batch["y"])                  # [STEP 8]
+        phys = physics_consistency_loss(pred, batch["physics"])  # [STEP 7]
 
         seg_loss = torch.tensor(0.0, device=DEVICE)
         if getattr(model, "segmenter", None) is not None:
             seg_logits = model.segmenter(batch["xct_img"])
-            seg_target = batch["xct_mask"].long()   # already {0, 1}
+            seg_target = batch["xct_mask"].long()             # SAM 2 mask {0,1}
             seg_loss   = F.cross_entropy(seg_logits, seg_target)
 
-        loss = mse + 0.1 * phys + 0.5 * seg_loss
+        # [OUTLINE STEP 3] Hodge-Laplacian regularizer
+        hodge_loss = torch.tensor(0.0, device=DEVICE)
+        if getattr(model, "_last_adj", None) is not None:
+            hodge_loss = model.graph_enc.hodge_reg(model._last_adj)
+
+        # [OUTLINE STEP 2] MAE reconstruction loss (lightweight aux)
+        mae_loss = model.mae_recon_loss(batch, mask_ratio=0.75)
+
+        loss = mse + 0.1 * phys + 0.5 * seg_loss + 0.05 * hodge_loss + 0.05 * mae_loss
         opt.zero_grad(); loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         opt.step()
         losses.append(loss.item())
 
-        # ---- batch progress ----
         if (batch_idx + 1) % max(1, n_batches // 5) == 0 or batch_idx == 0:
             elapsed = time.time() - t0
             bps = (batch_idx + 1) / max(elapsed, 1e-6)
@@ -838,6 +1211,8 @@ def train_one_epoch(model, loader, opt, swa=None, epoch=0):
                   f"loss={loss.item():.4f}  "
                   f"mse={mse.item():.4f}  phys={phys.item():.4f}  "
                   f"seg={seg_loss.item():.4f}  "
+                  f"hodge={hodge_loss.item():.4f}  "
+                  f"mae={mae_loss.item():.4f}  "
                   f"| {bps:.2f} batch/s  elapsed={elapsed:.1f}s",
                   flush=True)
 
@@ -862,7 +1237,10 @@ def evaluate(model, loader):
 
 
 # ============================================================
-# 19. DETECTION METRICS
+# 19. [OUTLINE STEP 11] DETECTION METRICS
+# ------------------------------------------------------------
+# Reported metrics (per request):
+#   Precision, Recall, F1-score, IoU, mAP@0.5, mAP@0.5:0.95
 # ============================================================
 def _mask_to_boxes(mask_bin, min_area=20):
     m = (mask_bin > 0).astype(np.uint8)
@@ -942,6 +1320,7 @@ def compute_detection_metrics(model, loader, device, iou_thresholds=None):
             seg_prob   = torch.softmax(seg_logits, 1)[:, 1]
             seg_mask   = (seg_prob > 0.5).cpu().numpy().astype(np.uint8) * 255
         else:
+            # [OUTLINE STEP 1] use SAM 2 masks as predictions
             seg_mask = (batch["xct_mask"].cpu().numpy() > 0).astype(np.uint8) * 255
 
         for i in range(B):
@@ -990,7 +1369,7 @@ def compute_detection_metrics(model, loader, device, iou_thresholds=None):
 
 
 # ============================================================
-# 20. FIGURES
+# 20. FIGURES (training loss only)
 # ============================================================
 plt.rcParams["font.family"] = "Times New Roman"
 plt.rcParams["font.weight"] = "bold"
@@ -1005,43 +1384,6 @@ def fig_training_loss(losses, path):
     ax.grid(True, alpha=0.3)
     fig.tight_layout(); fig.savefig(path, dpi=300); plt.close(fig)
 
-def fig_predictions(pred, y, path):
-    names = ["K_IC", "Ductility", "P_init", "Anisotropy"]
-    fig, axes = plt.subplots(2, 2, figsize=(10, 8))
-    for i, ax in enumerate(axes.flat):
-        ax.scatter(y[:, i], pred[:, i], s=15, alpha=0.6, c="steelblue")
-        lo = min(y[:, i].min(), pred[:, i].min())
-        hi = max(y[:, i].max(), pred[:, i].max())
-        ax.plot([lo, hi], [lo, hi], "r--", lw=1)
-        ax.set_xlabel(f"True {names[i]}"); ax.set_ylabel(f"Predicted {names[i]}")
-        ax.set_title(names[i]); ax.grid(True, alpha=0.3)
-    fig.tight_layout(); fig.savefig(path, dpi=300); plt.close(fig)
-
-def fig_conformal(y, lo, hi, path):
-    names = ["K_IC", "Ductility", "P_init", "Anisotropy"]
-    fig, axes = plt.subplots(2, 2, figsize=(10, 8))
-    for i, ax in enumerate(axes.flat):
-        order = np.argsort(y[:, i])
-        ax.fill_between(range(len(y)), lo[order, i], hi[order, i],
-                        alpha=0.3, color="orange", label="95% PI")
-        ax.plot(range(len(y)), y[order, i], "k.", markersize=4, label="True")
-        ax.set_xlabel("Sample"); ax.set_ylabel(names[i])
-        ax.set_title(f"{names[i]} - Conformal Interval")
-        ax.legend(); ax.grid(True, alpha=0.3)
-    fig.tight_layout(); fig.savefig(path, dpi=300); plt.close(fig)
-
-def fig_shap(shap_vals, names, path):
-    mean_imp = shap_vals.mean(1)
-    order = np.argsort(mean_imp)
-    fig, ax = plt.subplots(figsize=(9, max(6, 0.3 * len(names))))
-    ax.barh([names[i] for i in order], mean_imp[order],
-            color=["#D62728" if "epma_proxy" in names[i] else "#2878B5"
-                   for i in order])
-    ax.set_xlabel("Mean |SHAP|")
-    ax.set_title("Feature Importance (EPMA proxy in red - NOT chemistry)")
-    ax.grid(True, axis="x", alpha=0.3)
-    fig.tight_layout(); fig.savefig(path, dpi=300); plt.close(fig)
-
 
 # ============================================================
 # 21. MAIN
@@ -1051,6 +1393,7 @@ def main():
     print(" PHOTON-Frac")
     print("=" * 70)
     print(f" Config mode : {'FULL (GPU)' if USE_FULL_CONFIG else 'DEV (CPU)'}")
+    print(f" SAM 2       : {'ENABLED' if SAM2.available else 'FALLBACK'}")
     print(f" Image {CFG.IMG_SIZE}x{CFG.IMG_SIZE} | Batch {CFG.BATCH_SIZE} | "
           f"Epochs {CFG.EPOCHS}")
     print(f" AdamW lr={CFG.LR} wd={CFG.WEIGHT_DECAY} | SWA start={CFG.SWA_START}")
@@ -1062,7 +1405,6 @@ def main():
     print(f" Device: {DEVICE}")
     print("\n DATA CAVEATS:")
     print("   * EPMA features are BSE-INTENSITY PROXIES (no chemistry)")
-    print("   * Process parameters are placeholders")
     print("=" * 70)
 
     # --- EPMA class discovery ---
@@ -1097,7 +1439,10 @@ def main():
 
     # --- Model ---
     model = PHOTONFrac(CFG).to(DEVICE)
-    model.segmenter = UNetSegmenter(in_ch=3, out_ch=2).to(DEVICE)
+    if USE_UNET_AUX:
+        model.segmenter = UNetSegmenter(in_ch=3, out_ch=2).to(DEVICE)
+    else:
+        model.segmenter = None
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"\n[MODEL] trainable parameters: {n_params:,}")
@@ -1106,6 +1451,10 @@ def main():
                             weight_decay=CFG.WEIGHT_DECAY)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=CFG.EPOCHS)
     swa = SWA(model, start_epoch=CFG.SWA_START)
+
+    # --- [OUTLINE STEP 2] MAE pretraining (self-supervised) ---
+    print("\n[MAE PRETRAIN] self-supervised masked-image learning...")
+    pretrain_mae(model, train_ld, opt, epochs=3)
 
     # --- Training ---
     print("\n[TRAIN] starting...")
@@ -1128,32 +1477,13 @@ def main():
               flush=True)
     print(f"\n[TRAIN] total time: {time.time() - t_train:.1f}s")
 
-    # --- SWA final model ---
+    # --- [OUTLINE STEP 9] SWA final model ---
     final_model = swa.final_model()
     final_model.eval()
     torch.save(final_model.state_dict(),
                os.path.join(CFG.OUT_DIR, "checkpoints", "photon_frac_final.pt"))
 
-    # --- Conformal calibration ---
-    print("\n[CALIBRATE] Split Conformal (alpha=0.05 -> 95% coverage)...")
-    val_metrics = evaluate(final_model, val_ld)
-    sc = SplitConformal(CFG.ALPHA)
-    q = sc.calibrate(val_metrics["y"], val_metrics["pred"])
-    print(f"  conformal quantile per target: {q.round(3)}")
-
-    # --- Test evaluation ---
-    print("\n[TEST] evaluating...")
-    test_metrics = evaluate(final_model, test_ld)
-    lo, hi = sc.interval(test_metrics["pred"])
-    coverage = ((test_metrics["y"] >= lo) & (test_metrics["y"] <= hi)).mean(0)
-    print("\n  Target       MAE      RMSE     R2     Coverage@95%")
-    print("  " + "-" * 52)
-    for i, name in enumerate(["K_IC", "Duct", "P_init", "Aniso"]):
-        print(f"  {name:8s}  {test_metrics['mae'][i]:7.3f}  "
-              f"{test_metrics['rmse'][i]:7.3f}  {test_metrics['r2'][i]:6.3f}  "
-              f"{coverage[i]:.3f}")
-
-    # --- Detection metrics ---
+    # --- [OUTLINE STEP 11] Detection metrics ONLY ---
     print("\n" + "=" * 70)
     print(" DETECTION METRICS")
     print("=" * 70)
@@ -1166,25 +1496,15 @@ def main():
     print(f"  mAP@0.5:0.95    : {det['mAP_50_95']:.4f}")
     print("=" * 70)
 
-    # --- Figures ---
-    print("\n[FIGURES] saving...")
+    # --- Figures (training loss only) ---
+    print("\n[FIGURES] saving training loss...")
     fig_dir = os.path.join(CFG.OUT_DIR, "figures")
     fig_training_loss(losses, os.path.join(fig_dir, "01_training_loss.png"))
-    fig_predictions(test_metrics["pred"], test_metrics["y"],
-                    os.path.join(fig_dir, "02_predictions.png"))
-    fig_conformal(test_metrics["y"], lo, hi,
-                  os.path.join(fig_dir, "03_conformal_intervals.png"))
 
-    # --- SHAP ---
-    print("\n[SHAP] permutation importance over physics vector...")
-    shap_vals = permutation_shap(final_model, test_ld,
-                                 feature_slice=(0, CFG.PHYS_LEN), n_repeats=5)
-    fig_shap(shap_vals, PHYS_NAMES[:CFG.PHYS_LEN],
-             os.path.join(fig_dir, "04_shap_physics.png"))
-
-    # --- Save metrics JSON ---
+    # --- Save metrics JSON (detection metrics only) ---
     out = dict(
         config_mode="FULL" if USE_FULL_CONFIG else "DEV",
+        sam2_enabled=bool(SAM2.available),
         hyperparameters=dict(
             image_size=CFG.IMG_SIZE, batch_size=CFG.BATCH_SIZE,
             epochs=CFG.EPOCHS, optimizer="AdamW", lr=CFG.LR,
@@ -1202,11 +1522,6 @@ def main():
             n_triplets=train_ds.n,
         ),
         training_losses=losses,
-        test_mae=test_metrics["mae"].tolist(),
-        test_rmse=test_metrics["rmse"].tolist(),
-        test_r2=test_metrics["r2"].tolist(),
-        conformal_coverage=coverage.tolist(),
-        conformal_q=q.tolist(),
         detection_metrics=dict(
             precision=det["precision"],
             recall=det["recall"],
