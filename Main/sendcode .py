@@ -97,24 +97,24 @@ class Config:
     OUT_DIR: str = "PHOTON_Frac_Outputs"
 
     # ---- Model dims (your hyperparameters) ----
-    IMG_SIZE:    int = 640          # row 1
+    IMG_SIZE:    int = 640         
     PATCH_SIZE:  int = 16
-    VIS_DIM:     int = 256          # row 10
+    VIS_DIM:     int = 256         
     GRAPH_DIM:   int = 128
     PHYSICS_DIM: int = 32
-    FUSION_DIM:  int = 256          # row 10
-    NUM_HEADS:   int = 8            # row 11
-    NUM_LAYERS:  int = 6            # row 12
-    FFN_DIM:     int = 1024         # row 13
-    DROPOUT:     float = 0.1        # row 14
+    FUSION_DIM:  int = 256          
+    NUM_HEADS:   int = 8           
+    NUM_LAYERS:  int = 6            
+    FFN_DIM:     int = 1024        
+    DROPOUT:     float = 0.1        
 
-    GRAPH_LAYERS: int = 3           # row 15
-    GRAPH_HEADS:  int = 4           # row 16
+    GRAPH_LAYERS: int = 3         
+    GRAPH_HEADS:  int = 4           
 
-    CONF_THRESH: float = 0.25       # row 18
-    NMS_IOU:     float = 0.50       # row 19
+    CONF_THRESH: float = 0.25      
+    NMS_IOU:     float = 0.50   
 
-    AUG_FLIP:   bool = True         # row 20
+    AUG_FLIP:   bool = True        
     AUG_ROTATE: bool = True
     AUG_SCALE:  bool = True
 
